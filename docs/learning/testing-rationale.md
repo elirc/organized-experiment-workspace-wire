@@ -1,0 +1,9 @@
+# Testing Rationale
+
+`tests/services/channelService.permissions.test.ts` verifies that `channelService.createChannel()` rejects a `GUEST` context with a `403`. This matters because role regressions often happen during otherwise-innocent product changes, and channel creation changes shared workspace structure for everyone. A fuller production suite would also hit `src/app/api/workspaces/[workspaceId]/channels/route.ts` end-to-end and verify the HTTP response body shape.
+
+`tests/validation/messageSchemas.test.ts` exercises `createChannelMessageSchema` in `src/lib/validation/messageSchemas.ts` and proves whitespace-only messages fail before business logic runs. That is worth protecting because the message-create path is high-volume, and boundary validation is cheaper and safer than letting every downstream layer rediscover the same problem. A more complete suite would cover oversized payloads, invalid attachment IDs, and malformed thread IDs.
+
+`tests/services/messageService.transition.test.ts` targets the nested-thread rejection in `messageService.postChannelMessage()` from `src/services/messageService.ts`. This is a great production guard because thread-depth rules are easy to weaken accidentally while refactoring, and the rest of the code assumes Slack-style single-root threads. A broader suite would also assert that valid root-thread replies increment `threadReplyCount` and create the correct notification side effects.
+
+`tests/repositories/messageRepository.isolation.test.ts` inspects the query shape produced by `messageRepository.searchMessages()` in `src/repositories/messageRepository.ts`. The exact risk here is a cross-tenant or cross-conversation leak through search, which is one of the highest-blast-radius bugs in a messaging app. A more thorough suite would run against a real test database and prove that inaccessible rows are absent even when matching content exists in another workspace.

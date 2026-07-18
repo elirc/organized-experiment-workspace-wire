@@ -1,0 +1,279 @@
+// What this file does: Defines the tenant-aware relational schema for workspaces, channels, DMs, messages, notifications, sync events, and audit logs.
+// What calls it: Prisma Client generation, every repository under `src/repositories`, and the seed script in `prisma/seed.ts`.
+// What it calls: The PostgreSQL datasource configured below.
+// One thing a junior engineer would likely get wrong when writing something similar: Modeling the domain without first-class tenant keys and then trying to bolt on workspace isolation later.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum WorkspaceRole {
+  OWNER
+  ADMIN
+  MEMBER
+  GUEST
+}
+
+enum ChannelRole {
+  MODERATOR
+  MEMBER
+}
+
+enum ChannelVisibility {
+  PUBLIC
+  PRIVATE
+}
+
+enum MessageKind {
+  STANDARD
+  SYSTEM
+}
+
+enum NotificationType {
+  MENTION
+  THREAD_REPLY
+}
+
+enum SyncEventType {
+  MESSAGE_CREATED
+  MESSAGE_DELETED
+  READ_STATE_UPDATED
+  PRESENCE_CHANGED
+  TYPING_CHANGED
+  CHANNEL_CREATED
+}
+
+model User {
+  id           String                        @id @default(cuid())
+  email        String                        @unique
+  displayName  String
+  passwordHash String
+  createdAt    DateTime                      @default(now())
+  memberships  WorkspaceMembership[]
+  sessions     Session[]
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  tokenHash  String   @unique
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model Workspace {
+  id                   String                       @id @default(cuid())
+  name                 String
+  slug                 String                       @unique
+  createdAt            DateTime                     @default(now())
+  memberships          WorkspaceMembership[]
+  channels             Channel[]
+  directConversations  DirectConversation[]
+  messages             Message[]
+  notifications        Notification[]
+  attachments          Attachment[]
+  syncEvents           SyncEvent[]
+  auditLogs            AuditLog[]
+}
+
+model WorkspaceMembership {
+  id                      String                        @id @default(cuid())
+  workspaceId             String
+  userId                  String
+  role                    WorkspaceRole
+  joinedAt                DateTime                      @default(now())
+  workspace               Workspace                     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user                    User                          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channelMemberships      ChannelMembership[]
+  conversationMemberships DirectConversationParticipant[]
+  authoredMessages        Message[]
+  uploadedAttachments     Attachment[]
+  notifications           Notification[]
+  channelReadStates       ChannelReadState[]
+  conversationReadStates  DirectConversationReadState[]
+  auditLogs               AuditLog[]
+
+  // ⚠️ SENIOR NOTE: Membership uniqueness is what makes `requireWorkspaceContext()` a safe tenant boundary instead of a best-effort lookup.
+  @@unique([workspaceId, userId])
+  @@index([userId, role])
+}
+
+model Channel {
+  id            String              @id @default(cuid())
+  workspaceId   String
+  createdById   String
+  name          String
+  description   String?
+  visibility    ChannelVisibility
+  createdAt     DateTime            @default(now())
+  workspace     Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  memberships   ChannelMembership[]
+  messages      Message[]
+  readStates    ChannelReadState[]
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId, visibility])
+}
+
+model ChannelMembership {
+  id          String      @id @default(cuid())
+  workspaceId String
+  channelId   String
+  userId      String
+  role        ChannelRole
+  joinedAt    DateTime    @default(now())
+  membership  WorkspaceMembership @relation(fields: [workspaceId, userId], references: [workspaceId, userId], onDelete: Cascade)
+  channel     Channel     @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@unique([channelId, userId])
+  @@index([workspaceId, userId])
+}
+
+model DirectConversation {
+  id            String                         @id @default(cuid())
+  workspaceId   String
+  createdAt     DateTime                       @default(now())
+  workspace     Workspace                      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  participants  DirectConversationParticipant[]
+  messages      Message[]
+  readStates    DirectConversationReadState[]
+
+  @@index([workspaceId, createdAt])
+}
+
+model DirectConversationParticipant {
+  id             String                   @id @default(cuid())
+  workspaceId    String
+  conversationId String
+  userId         String
+  joinedAt       DateTime                 @default(now())
+  membership     WorkspaceMembership      @relation(fields: [workspaceId, userId], references: [workspaceId, userId], onDelete: Cascade)
+  conversation   DirectConversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, userId])
+  @@index([workspaceId, userId])
+}
+
+model Message {
+  id                   String                @id @default(cuid())
+  workspaceId          String
+  authorMembershipId   String
+  channelId            String?
+  directConversationId String?
+  parentMessageId      String?
+  content              String
+  normalizedContent    String
+  kind                 MessageKind          @default(STANDARD)
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+  deletedAt            DateTime?
+  threadReplyCount     Int                  @default(0)
+  workspace            Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  authorMembership     WorkspaceMembership  @relation(fields: [authorMembershipId], references: [id], onDelete: Restrict)
+  channel              Channel?             @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  directConversation   DirectConversation?  @relation(fields: [directConversationId], references: [id], onDelete: Cascade)
+  parentMessage        Message?             @relation("MessageThread", fields: [parentMessageId], references: [id], onDelete: SetNull)
+  threadReplies        Message[]            @relation("MessageThread")
+  attachments          Attachment[]
+  notifications        Notification[]
+
+  @@index([workspaceId, channelId, createdAt])
+  @@index([workspaceId, directConversationId, createdAt])
+  @@index([workspaceId, parentMessageId])
+  @@index([workspaceId, normalizedContent])
+}
+
+model Attachment {
+  id                     String               @id @default(cuid())
+  workspaceId            String
+  messageId              String?
+  uploadedByMembershipId String
+  fileName               String
+  contentType            String
+  sizeBytes              Int
+  storagePath            String
+  createdAt              DateTime             @default(now())
+  workspace              Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  message                Message?             @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  uploadedByMembership   WorkspaceMembership  @relation(fields: [uploadedByMembershipId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, messageId])
+}
+
+model Notification {
+  id                   String               @id @default(cuid())
+  workspaceId          String
+  recipientMembershipId String
+  messageId            String?
+  type                 NotificationType
+  isRead               Boolean              @default(false)
+  createdAt            DateTime             @default(now())
+  workspace            Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  recipientMembership  WorkspaceMembership  @relation(fields: [recipientMembershipId], references: [id], onDelete: Cascade)
+  message              Message?             @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, recipientMembershipId, isRead])
+}
+
+model ChannelReadState {
+  id               String               @id @default(cuid())
+  workspaceId      String
+  channelId        String
+  membershipId     String
+  lastReadEventId  Int                  @default(0)
+  updatedAt        DateTime             @updatedAt
+  channel          Channel              @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  membership       WorkspaceMembership  @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+
+  @@unique([channelId, membershipId])
+  @@index([workspaceId, membershipId])
+}
+
+model DirectConversationReadState {
+  id               String               @id @default(cuid())
+  workspaceId      String
+  conversationId   String
+  membershipId     String
+  lastReadEventId  Int                  @default(0)
+  updatedAt        DateTime             @updatedAt
+  conversation     DirectConversation   @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  membership       WorkspaceMembership  @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, membershipId])
+  @@index([workspaceId, membershipId])
+}
+
+model SyncEvent {
+  id          Int           @id @default(autoincrement())
+  workspaceId String
+  type        SyncEventType
+  entityId    String
+  payload     Json
+  createdAt   DateTime      @default(now())
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  // ⚠️ SENIOR NOTE: Cursor ordering must be monotonic and cheap to page through or reconnect behavior degrades under load.
+  @@index([workspaceId, id])
+}
+
+model AuditLog {
+  id               String               @id @default(cuid())
+  workspaceId      String
+  actorMembershipId String
+  action           String
+  targetType       String
+  targetId         String
+  metadata         Json
+  createdAt        DateTime             @default(now())
+  workspace        Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  actorMembership  WorkspaceMembership  @relation(fields: [actorMembershipId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, action, createdAt])
+}
