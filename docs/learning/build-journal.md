@@ -2,7 +2,7 @@
 
 ## Stage 1
 Built the project skeleton, config, and Prisma model in `package.json`, `tsconfig.json`, and `prisma/schema.prisma`.
-Decision made: use Next.js + TypeScript + Prisma + PostgreSQL + REST + Socket.IO-style websocket gateway.
+Decision made: use Next.js + TypeScript + Prisma + PostgreSQL + REST + a Socket.IO websocket gateway (`socket.io` / `socket.io-client` 4.8 in `package.json`, attached by a custom `server.ts`).
 Why: the app needs both structured CRUD-style APIs and long-lived realtime connections, and this stack keeps the boundaries explicit.
 
 ## Stage 2
@@ -81,7 +81,7 @@ What a junior reviewer might approve without questioning: A globally unique `mes
 Purpose in one sentence: Implement service-layer business rules for channels, messages, DMs, notifications, sync, and attachments.
 Files with novel logic: `src/services/channelService.ts`, `src/services/messageService.ts`, `src/services/directMessageService.ts`, `src/services/presenceService.ts`, `src/services/attachmentService.ts`
 Reviewer focus:
-`src/services/messageService.ts` — verify the transaction boundary wraps message write, notifications, attachments, audit, and sync.
+`src/services/messageService.ts` — verify the transaction boundary wraps message write, notifications, attachments, audit, and sync. (It does, lines 83-240; the channel access check at line 81 sits just outside it. `directMessageService.postMessage()` has the same shape but writes no audit row and no notifications.)
 `src/services/channelService.ts` — verify private-channel access is checked after the channel load.
 `src/services/directMessageService.ts` — verify DM authorization uses conversation participation, not just workspace membership.
 What a junior reviewer might approve without questioning: Publishing realtime events before the transaction commits.
@@ -92,8 +92,8 @@ Files with novel logic: `src/app/api/workspaces/[workspaceId]/channels/[channelI
 Reviewer focus:
 `src/lib/realtime/socketServer.ts` — verify room subscription checks membership against the requested workspace.
 `src/app/api/workspaces/[workspaceId]/channels/[channelId]/messages/route.ts` — verify the route validates input before calling the service.
-`src/lib/routeHandler.ts` — verify domain errors retain their intended status codes.
-What a junior reviewer might approve without questioning: Letting websocket handlers trust a client-supplied workspace ID or user ID.
+`src/lib/routeHandler.ts` — verify domain errors retain their intended status codes. (They do; non-domain errors such as `SyntaxError` from `request.json()` and Prisma constraint errors all collapse to 500.)
+What a junior reviewer might approve without questioning: Letting websocket handlers trust a client-supplied workspace ID or user ID. The handlers here do not; `typing:update` looks up the cached membership for the supplied `workspaceId` (`socketServer.ts` line 96). What a reviewer at this slice should have questioned instead is the bus fan-out at lines 143-150, which sends every workspace event to every member regardless of channel access.
 
 ### Slice 4
 Purpose in one sentence: Build the client shell, React Query hooks, and reconnect-aware realtime client.
@@ -112,3 +112,28 @@ Reviewer focus:
 `prisma/seed.ts` — verify sample data respects the same permission model as production code.
 `docs/architecture/request-lifecycle.md` — verify the documented paths match real files and functions.
 What a junior reviewer might approve without questioning: Docs that describe generic patterns but do not name the actual files that enforce them.
+
+## Post-build review: what the slices left unfinished
+
+A later documentation pass re-read the code against these docs. The paths and function names were accurate; the problems were in ordering claims and in what the slices never finished. Listed with the slice that should have caught each.
+
+| Slice | Gap | Evidence |
+| --- | --- | --- |
+| 1 | Repositories include full `User` rows, so `passwordHash` reaches API responses and the client shell | `messageRepository.ts` lines 14-21, `directConversationRepository.ts` lines 29-38 and 58-68 |
+| 1 | `SyncEvent` rows are scoped by workspace only; private channel names travel in `CHANNEL_CREATED` | `syncRepository.ts` lines 29-46, `channelService.ts` lines 77-81 |
+| 2 | Presence and typing are persisted as sync events on every change, despite being described as ephemeral | `presenceService.ts` lines 53-58 and 92-97 |
+| 2 | No code marks notifications read; `canModerateChannel()` is never called; `Message.deletedAt`, `MessageKind` and `MESSAGE_DELETED` have no writer | grep across `src/` |
+| 3 | Validation runs after context resolution in every route (earlier docs said the reverse); malformed JSON and unique violations become 500 | e.g. `messages/route.ts` lines 34-36, `routeHandler.ts` lines 12-22 |
+| 3 | Sockets are never re-authorized after logout or membership removal; CORS reflects any origin | `socketServer.ts` lines 65-81 |
+| 4 | The client discards `events` from `/sync` and refetches everything on every event, including each typing keystroke | `useWorkspaceRealtime.ts` lines 37-49 and 76-83 |
+| 4 | Read-state hooks exist but are not wired into the UI; there is no thread UI, so `parentMessageId` is reachable only through the API | `useChannelMessages.ts` lines 38-49, `message-composer.tsx` lines 53-57 |
+| 5 | Three of four tests need env vars and a generated Prisma client to import, and there is no `.env.example` | `src/lib/env.ts` line 16, `src/lib/db.ts` lines 16-24 |
+| 5 | The seed is not idempotent for messages: each run inserts the three sample messages and the sync event again | `prisma/seed.ts` lines 174-213 use `create`, not `upsert` |
+
+Senior takeaway: the build got the *row* boundary (tenant and participant filters) right almost everywhere, and got the *column* boundary (what fields leave the server) and the *delivery* boundary (who receives realtime events) wrong. Those are the two review questions to add to every slice: "which columns does this return?" and "who receives this event?"
+
+## Exercises
+
+Goal: practice slice review. **Check:** pick Slice 2 and write three review comments that a senior would leave, each with a file and line number from this repository.
+
+Goal: re-order the slices. **Check:** argue whether the sync-event scoping problem is cheaper to fix in Slice 1 (repository filter) or Slice 3 (socket rooms), and list the files each option touches.
